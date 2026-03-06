@@ -27,7 +27,9 @@ data/user_info.csv
 database/health.db
 
 # Trained models (generated â€” can be large)
-models/*.pkl
+models/**
+!models/.gitkeep
+!models/README.md
 
 # Logs and saved plans (generated)
 logs/
