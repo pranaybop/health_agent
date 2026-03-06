@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.cache/
+.pytest_cache/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Data (user-specific — not committed)
+data/export.xml
+data/raw_*.csv
+data/daily_metrics.csv
+data/user_info.csv
+
+# Database (generated)
+database/health.db
+
+# Trained models (generated — can be large)
+models/*.pkl
+
+# Logs and saved plans (generated)
+logs/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment variables
+.env
