@@ -1,23 +1,25 @@
-"""
-Apple Health export.xml streaming parser.
+﻿"""
+Apple Health export.xml parser.
 
-Performs a single pass through the (potentially multi-GB) export.xml using
-iterparse, extracting Records, Workouts, ActivitySummaries, and the <Me>
-user-info element.  Outputs separate CSVs for each data type.
+Primary path: strict XML iterparse for speed and correctness.
+Fallback path: if XML is malformed/corrupted, sanitize and use a relaxed
+line-based extractor for Record/Workout/ActivitySummary/Me tags.
 
 Usage
 -----
-    python scripts/parse_health_data.py                # uses default paths
+    python scripts/parse_health_data.py
     python scripts/parse_health_data.py /path/to/export.xml
 """
 
 from __future__ import annotations
 
 import csv
+import html
 import logging
+import re
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
 # Allow running as script or as imported module
@@ -42,10 +44,6 @@ except ImportError:
     )
 
 logger = logging.getLogger(__name__)
-
-# ──────────────────────────────────────────────
-# Constants
-# ──────────────────────────────────────────────
 
 TARGET_RECORD_TYPES = {
     "HKQuantityTypeIdentifierBodyMass",
@@ -73,6 +71,7 @@ RECORD_FIELDS = [
     "unit",
     "source_name",
 ]
+
 WORKOUT_FIELDS = [
     "workout_type",
     "start_date",
@@ -83,6 +82,7 @@ WORKOUT_FIELDS = [
     "total_energy_kcal",
     "source_name",
 ]
+
 ACTIVITY_FIELDS = [
     "date",
     "active_energy_burned",
@@ -90,14 +90,14 @@ ACTIVITY_FIELDS = [
 ]
 
 FLUSH_THRESHOLD = 50_000
-
 KG_TO_LB = 2.20462
 KM_TO_MI = 0.621371
 
+SANITIZED_EXPORT_XML_PATH = DATA_DIR / "export.sanitized.xml"
+_ALLOWED_XML_CONTROL_BYTES = {0x09, 0x0A, 0x0D}
 
-# ──────────────────────────────────────────────
-# Date parsing
-# ──────────────────────────────────────────────
+_ATTR_RE = re.compile(r'([A-Za-z0-9_:-]+)="([^"]*)"')
+
 
 def parse_apple_date(date_str: str) -> datetime | None:
     """Parse Apple Health date string into a timezone-aware datetime.
@@ -113,10 +113,6 @@ def parse_apple_date(date_str: str) -> datetime | None:
         return None
 
 
-# ──────────────────────────────────────────────
-# CSV flush helpers
-# ──────────────────────────────────────────────
-
 def _flush_csv(
     rows: list[dict],
     path: Path,
@@ -124,7 +120,7 @@ def _flush_csv(
     *,
     append: bool = False,
 ) -> None:
-    """Write *rows* to a CSV, optionally appending."""
+    """Write rows to CSV, optionally appending."""
     if not rows:
         return
     mode = "a" if append else "w"
@@ -136,197 +132,178 @@ def _flush_csv(
         writer.writerows(rows)
 
 
-# ──────────────────────────────────────────────
-# Main parser
-# ──────────────────────────────────────────────
+def create_sanitized_xml_copy(
+    src_path: Path,
+    dst_path: Path = SANITIZED_EXPORT_XML_PATH,
+) -> tuple[Path, int]:
+    """Create a sanitized XML copy by removing invalid control bytes."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
 
-def parse_health_export(xml_path: Path = EXPORT_XML_PATH) -> dict:
-    """Stream-parse *xml_path* and write CSVs for records, workouts,
-    activity summaries, and user info.
-
-    Returns
-    -------
-    dict with counts: ``{"records": int, "workouts": int,
-    "activities": int}``.
-    """
-    if not xml_path.exists():
-        raise FileNotFoundError(f"Export file not found: {xml_path}")
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-    record_rows: list[dict] = []
-    workout_rows: list[dict] = []
-    activity_rows: list[dict] = []
-    user_info: dict[str, str] = {}
-
-    records_written = 0
-    workouts_written = 0
-    first_flush = True
-
-    context = ET.iterparse(str(xml_path), events=("end",))
-
-    for _, elem in context:
-        tag = elem.tag
-
-        # ── <Me> element (user demographics) ──
-        if tag == "Me":
-            dob = elem.get("HKCharacteristicTypeIdentifierDateOfBirth", "")
-            sex = elem.get("HKCharacteristicTypeIdentifierBiologicalSex", "")
-            # Clean up the sex string
-            sex = sex.replace("HKBiologicalSex", "") if sex else ""
-            user_info["date_of_birth"] = dob
-            user_info["biological_sex"] = sex
-            elem.clear()
-            continue
-
-        # ── <Record> element ──
-        if tag == "Record":
-            rec_type = elem.get("type", "")
-            if rec_type not in TARGET_RECORD_TYPES:
-                elem.clear()
-                continue
-
-            start_str = elem.get("startDate", "")
-            end_str = elem.get("endDate", "")
-            raw_value = elem.get("value", "")
-            unit = elem.get("unit", "")
-            source = elem.get("sourceName", "")
-
-            # Sleep: keep only actual sleep categories
-            if rec_type == "HKCategoryTypeIdentifierSleepAnalysis":
-                if raw_value not in SLEEP_ASLEEP_VALUES:
-                    elem.clear()
+    removed = 0
+    with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
+        while True:
+            chunk = src.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            clean = bytearray()
+            for b in chunk:
+                if b < 0x20 and b not in _ALLOWED_XML_CONTROL_BYTES:
+                    removed += 1
                     continue
-                # For sleep, store the enum as value; duration computed later
-                value = raw_value
-            else:
-                try:
-                    value = float(raw_value)
-                except (ValueError, TypeError):
-                    elem.clear()
-                    continue
+                clean.append(b)
+            dst.write(clean)
 
-                # Unit conversions
-                if rec_type == "HKQuantityTypeIdentifierBodyMass" and unit == "kg":
-                    value = round(value * KG_TO_LB, 2)
-                    unit = "lb"
-                elif (
-                    rec_type == "HKQuantityTypeIdentifierDistanceWalkingRunning"
-                    and unit == "km"
-                ):
-                    value = round(value * KM_TO_MI, 4)
-                    unit = "mi"
-                elif rec_type == "HKQuantityTypeIdentifierHeight":
-                    # Store height; keep in cm
-                    if unit == "in":
-                        value = round(value * 2.54, 1)
-                        unit = "cm"
-                    elif unit == "ft":
-                        value = round(value * 30.48, 1)
-                        unit = "cm"
-                    elif unit == "m":
-                        value = round(value * 100, 1)
-                        unit = "cm"
-                    # Store latest height in user_info
-                    user_info["height_cm"] = str(value)
+    return dst_path, removed
 
-            record_rows.append(
-                {
-                    "record_type": rec_type,
-                    "start_date": start_str,
-                    "end_date": end_str,
-                    "value": value,
-                    "unit": unit,
-                    "source_name": source,
-                }
-            )
 
-            # Periodic flush
-            if len(record_rows) >= FLUSH_THRESHOLD:
-                _flush_csv(
-                    record_rows,
-                    RAW_RECORDS_CSV,
-                    RECORD_FIELDS,
-                    append=not first_flush,
-                )
-                records_written += len(record_rows)
-                record_rows.clear()
-                first_flush = False
+def _to_float(raw: str | float | int | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
 
-            elem.clear()
-            continue
 
-        # ── <Workout> element ──
-        if tag == "Workout":
-            workout_type = elem.get("workoutActivityType", "")
-            start_str = elem.get("startDate", "")
-            end_str = elem.get("endDate", "")
-            duration = elem.get("duration", "0")
-            duration_unit = elem.get("durationUnit", "min")
-            total_dist = elem.get("totalDistance", "")
-            dist_unit = elem.get("totalDistanceUnit", "")
-            total_energy = elem.get("totalEnergyBurned", "")
-            source = elem.get("sourceName", "")
+def _extract_attrs_from_line(line: str) -> dict[str, str]:
+    return {k: html.unescape(v) for k, v in _ATTR_RE.findall(line)}
 
-            try:
-                dur_min = float(duration)
-                if duration_unit != "min":
-                    dur_min = dur_min / 60.0
-            except (ValueError, TypeError):
-                dur_min = 0.0
 
-            # Convert distance to miles
-            try:
-                dist_val = float(total_dist) if total_dist else 0.0
-                if dist_unit == "km":
-                    dist_val = round(dist_val * KM_TO_MI, 4)
-                    dist_unit = "mi"
-            except (ValueError, TypeError):
-                dist_val = 0.0
+def _handle_me_attrs(attrs: dict[str, str], user_info: dict[str, str]) -> None:
+    dob = attrs.get("HKCharacteristicTypeIdentifierDateOfBirth", "")
+    sex = attrs.get("HKCharacteristicTypeIdentifierBiologicalSex", "")
+    sex = sex.replace("HKBiologicalSex", "") if sex else ""
+    user_info["date_of_birth"] = dob
+    user_info["biological_sex"] = sex
 
-            try:
-                energy_val = float(total_energy) if total_energy else 0.0
-            except (ValueError, TypeError):
-                energy_val = 0.0
 
-            workout_rows.append(
-                {
-                    "workout_type": workout_type,
-                    "start_date": start_str,
-                    "end_date": end_str,
-                    "duration_minutes": round(dur_min, 2),
-                    "total_distance": dist_val,
-                    "distance_unit": dist_unit or "mi",
-                    "total_energy_kcal": round(energy_val, 2),
-                    "source_name": source,
-                }
-            )
-            elem.clear()
-            continue
+def _handle_record_attrs(
+    attrs: dict[str, str],
+    record_rows: list[dict],
+    user_info: dict[str, str],
+) -> bool:
+    """Process a Record tag's attributes. Returns True if row appended."""
+    rec_type = attrs.get("type", "")
+    if rec_type not in TARGET_RECORD_TYPES:
+        return False
 
-        # ── <ActivitySummary> element ──
-        if tag == "ActivitySummary":
-            date_comp = elem.get("dateComponents", "")
-            energy = elem.get("activeEnergyBurned", "0")
-            exercise = elem.get("appleExerciseTime", "0")
+    start_str = attrs.get("startDate", "")
+    end_str = attrs.get("endDate", "")
+    raw_value = attrs.get("value", "")
+    unit = attrs.get("unit", "")
+    source = attrs.get("sourceName", "")
 
-            try:
-                activity_rows.append(
-                    {
-                        "date": date_comp,
-                        "active_energy_burned": float(energy),
-                        "apple_exercise_time": float(exercise),
-                    }
-                )
-            except (ValueError, TypeError):
-                pass
-            elem.clear()
-            continue
+    if rec_type == "HKCategoryTypeIdentifierSleepAnalysis":
+        if raw_value not in SLEEP_ASLEEP_VALUES:
+            return False
+        value: str | float = raw_value
+    else:
+        val = _to_float(raw_value)
+        if val is None:
+            return False
 
-        # Clear any other elements to free memory
-        elem.clear()
+        if rec_type == "HKQuantityTypeIdentifierBodyMass" and unit == "kg":
+            val = round(val * KG_TO_LB, 2)
+            unit = "lb"
+        elif rec_type == "HKQuantityTypeIdentifierDistanceWalkingRunning" and unit == "km":
+            val = round(val * KM_TO_MI, 4)
+            unit = "mi"
+        elif rec_type == "HKQuantityTypeIdentifierHeight":
+            if unit == "in":
+                val = round(val * 2.54, 1)
+                unit = "cm"
+            elif unit == "ft":
+                val = round(val * 30.48, 1)
+                unit = "cm"
+            elif unit == "m":
+                val = round(val * 100, 1)
+                unit = "cm"
+            user_info["height_cm"] = str(val)
 
-    # ── Final flush ──
+        value = val
+
+    record_rows.append(
+        {
+            "record_type": rec_type,
+            "start_date": start_str,
+            "end_date": end_str,
+            "value": value,
+            "unit": unit,
+            "source_name": source,
+        }
+    )
+    return True
+
+
+def _handle_workout_attrs(attrs: dict[str, str], workout_rows: list[dict]) -> bool:
+    workout_type = attrs.get("workoutActivityType", "")
+    start_str = attrs.get("startDate", "")
+    end_str = attrs.get("endDate", "")
+    duration = attrs.get("duration", "0")
+    duration_unit = attrs.get("durationUnit", "min")
+    total_dist = attrs.get("totalDistance", "")
+    dist_unit = attrs.get("totalDistanceUnit", "")
+    total_energy = attrs.get("totalEnergyBurned", "")
+    source = attrs.get("sourceName", "")
+
+    dur_min = _to_float(duration)
+    if dur_min is None:
+        dur_min = 0.0
+    if duration_unit != "min":
+        dur_min = dur_min / 60.0
+
+    dist_val = _to_float(total_dist)
+    if dist_val is None:
+        dist_val = 0.0
+    if dist_unit == "km":
+        dist_val = round(dist_val * KM_TO_MI, 4)
+        dist_unit = "mi"
+
+    energy_val = _to_float(total_energy)
+    if energy_val is None:
+        energy_val = 0.0
+
+    workout_rows.append(
+        {
+            "workout_type": workout_type,
+            "start_date": start_str,
+            "end_date": end_str,
+            "duration_minutes": round(dur_min, 2),
+            "total_distance": dist_val,
+            "distance_unit": dist_unit or "mi",
+            "total_energy_kcal": round(energy_val, 2),
+            "source_name": source,
+        }
+    )
+    return True
+
+
+def _handle_activity_attrs(attrs: dict[str, str], activity_rows: list[dict]) -> bool:
+    date_comp = attrs.get("dateComponents", "")
+    energy = _to_float(attrs.get("activeEnergyBurned", "0"))
+    exercise = _to_float(attrs.get("appleExerciseTime", "0"))
+    if energy is None or exercise is None:
+        return False
+
+    activity_rows.append(
+        {
+            "date": date_comp,
+            "active_energy_burned": energy,
+            "apple_exercise_time": exercise,
+        }
+    )
+    return True
+
+
+def _finalize_outputs(
+    *,
+    record_rows: list[dict],
+    workout_rows: list[dict],
+    activity_rows: list[dict],
+    user_info: dict[str, str],
+    records_written: int,
+    first_flush: bool,
+) -> dict:
     _flush_csv(
         record_rows,
         RAW_RECORDS_CSV,
@@ -338,7 +315,6 @@ def parse_health_export(xml_path: Path = EXPORT_XML_PATH) -> dict:
     _flush_csv(workout_rows, RAW_WORKOUTS_CSV, WORKOUT_FIELDS)
     _flush_csv(activity_rows, RAW_ACTIVITY_CSV, ACTIVITY_FIELDS)
 
-    # Write user info
     if user_info:
         with open(USER_INFO_CSV, "w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
@@ -352,7 +328,7 @@ def parse_health_export(xml_path: Path = EXPORT_XML_PATH) -> dict:
         "activities": len(activity_rows),
     }
     logger.info(
-        "Parse complete — records: %d, workouts: %d, activity summaries: %d",
+        "Parse complete - records: %d, workouts: %d, activity summaries: %d",
         counts["records"],
         counts["workouts"],
         counts["activities"],
@@ -360,9 +336,165 @@ def parse_health_export(xml_path: Path = EXPORT_XML_PATH) -> dict:
     return counts
 
 
-# ──────────────────────────────────────────────
-# CLI entry point
-# ──────────────────────────────────────────────
+def parse_health_export_relaxed(xml_path: Path) -> dict:
+    """Relaxed parser for malformed XML.
+
+    Reads file line-by-line and extracts attributes from start tags.
+    This intentionally ignores full XML tree validity.
+    """
+    logger.warning("Using relaxed line-based parser for malformed XML: %s", xml_path)
+
+    record_rows: list[dict] = []
+    workout_rows: list[dict] = []
+    activity_rows: list[dict] = []
+    user_info: dict[str, str] = {}
+
+    records_written = 0
+    first_flush = True
+
+    with open(xml_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw_line in fh:
+            line = raw_line.lstrip()
+            if not line.startswith("<"):
+                continue
+
+            if line.startswith("<Me "):
+                attrs = _extract_attrs_from_line(line)
+                _handle_me_attrs(attrs, user_info)
+                continue
+
+            if line.startswith("<Record "):
+                attrs = _extract_attrs_from_line(line)
+                appended = _handle_record_attrs(attrs, record_rows, user_info)
+                if appended and len(record_rows) >= FLUSH_THRESHOLD:
+                    _flush_csv(
+                        record_rows,
+                        RAW_RECORDS_CSV,
+                        RECORD_FIELDS,
+                        append=not first_flush,
+                    )
+                    records_written += len(record_rows)
+                    record_rows.clear()
+                    first_flush = False
+                continue
+
+            if line.startswith("<Workout "):
+                attrs = _extract_attrs_from_line(line)
+                _handle_workout_attrs(attrs, workout_rows)
+                continue
+
+            if line.startswith("<ActivitySummary "):
+                attrs = _extract_attrs_from_line(line)
+                _handle_activity_attrs(attrs, activity_rows)
+                continue
+
+    return _finalize_outputs(
+        record_rows=record_rows,
+        workout_rows=workout_rows,
+        activity_rows=activity_rows,
+        user_info=user_info,
+        records_written=records_written,
+        first_flush=first_flush,
+    )
+
+
+def parse_health_export(
+    xml_path: Path = EXPORT_XML_PATH,
+    *,
+    _sanitized_retry: bool = False,
+) -> dict:
+    """Parse XML using strict parser, with sanitize + relaxed fallback."""
+    if not xml_path.exists():
+        raise FileNotFoundError(f"Export file not found: {xml_path}")
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    record_rows: list[dict] = []
+    workout_rows: list[dict] = []
+    activity_rows: list[dict] = []
+    user_info: dict[str, str] = {}
+
+    records_written = 0
+    first_flush = True
+
+    context = ET.iterparse(str(xml_path), events=("end",))
+
+    try:
+        for _, elem in context:
+            tag = elem.tag
+            attrs = elem.attrib
+
+            if tag == "Me":
+                _handle_me_attrs(attrs, user_info)
+                elem.clear()
+                continue
+
+            if tag == "Record":
+                appended = _handle_record_attrs(attrs, record_rows, user_info)
+                if appended and len(record_rows) >= FLUSH_THRESHOLD:
+                    _flush_csv(
+                        record_rows,
+                        RAW_RECORDS_CSV,
+                        RECORD_FIELDS,
+                        append=not first_flush,
+                    )
+                    records_written += len(record_rows)
+                    record_rows.clear()
+                    first_flush = False
+                elem.clear()
+                continue
+
+            if tag == "Workout":
+                _handle_workout_attrs(attrs, workout_rows)
+                elem.clear()
+                continue
+
+            if tag == "ActivitySummary":
+                _handle_activity_attrs(attrs, activity_rows)
+                elem.clear()
+                continue
+
+            elem.clear()
+
+    except ET.ParseError as exc:
+        line = None
+        col = None
+        if hasattr(exc, "position") and exc.position:
+            line, col = exc.position
+
+        if not _sanitized_retry:
+            logger.warning(
+                "XML parse failed at line %s, column %s (%s). Retrying with sanitized copy.",
+                line,
+                col,
+                exc,
+            )
+            sanitized_path, removed = create_sanitized_xml_copy(xml_path)
+            logger.info(
+                "Sanitized XML written to %s (removed %d invalid control bytes).",
+                sanitized_path,
+                removed,
+            )
+            return parse_health_export(sanitized_path, _sanitized_retry=True)
+
+        logger.warning(
+            "Sanitized XML still malformed at line %s, column %s (%s). "
+            "Switching to relaxed parser.",
+            line,
+            col,
+            exc,
+        )
+        return parse_health_export_relaxed(xml_path)
+
+    return _finalize_outputs(
+        record_rows=record_rows,
+        workout_rows=workout_rows,
+        activity_rows=activity_rows,
+        user_info=user_info,
+        records_written=records_written,
+        first_flush=first_flush,
+    )
+
 
 if __name__ == "__main__":
     logging.basicConfig(
@@ -371,6 +503,8 @@ if __name__ == "__main__":
     )
     xml_path = Path(sys.argv[1]) if len(sys.argv) > 1 else EXPORT_XML_PATH
     counts = parse_health_export(xml_path)
-    print(f"Parsed {counts['records']} records, "
-          f"{counts['workouts']} workouts, "
-          f"{counts['activities']} activity summaries.")
+    print(
+        f"Parsed {counts['records']} records, "
+        f"{counts['workouts']} workouts, "
+        f"{counts['activities']} activity summaries."
+    )

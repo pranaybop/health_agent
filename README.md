@@ -8,13 +8,15 @@ A local autonomous health assistant that processes Apple Health data, runs ML pr
 export.xml → parse → aggregate → features → predict → LLM plan → notify
 ```
 
-| Stage | Script | Output |
-|---|---|---|
-| Parse | `scripts/parse_health_data.py` | `data/raw_*.csv` |
+
+| Stage     | Script                         | Output                                         |
+| --------- | ------------------------------ | ---------------------------------------------- |
+| Parse     | `scripts/parse_health_data.py` | `data/raw_*.csv`                               |
 | Aggregate | `scripts/aggregate_metrics.py` | `database/health.db`, `data/daily_metrics.csv` |
-| Features | `scripts/build_features.py` | In-memory DataFrame |
-| Train | `scripts/train_models.py` | `models/*.pkl` |
-| Daily run | `scripts/run_health_agent.py` | Pushover notification + log |
+| Features  | `scripts/build_features.py`    | In-memory DataFrame                            |
+| Train     | `scripts/train_models.py`      | `models/*.pkl`                                 |
+| Daily run | `scripts/run_health_agent.py`  | Pushover notification + log                    |
+
 
 ## Requirements
 
@@ -72,6 +74,7 @@ python scripts/run_health_agent.py
 ```
 
 This will:
+
 1. Re-parse export.xml if it has changed (skips otherwise)
 2. Aggregate new data into SQLite
 3. Compute features (sleep debt, training load, recovery score, etc.)
@@ -152,30 +155,35 @@ health_agent/
 
 ## Metrics Tracked
 
-| Metric | Source | Unit |
-|---|---|---|
-| Weight | Body Mass records | lb |
-| Sleep | Sleep Analysis records | hours |
-| Steps | Step Count records | count |
-| Resting HR | Resting Heart Rate | bpm |
-| HRV | Heart Rate Variability SDNN | ms |
-| Active Calories | Active Energy Burned | kcal |
-| Running Distance | Walking + Running Distance | miles |
-| Workout Minutes | Workout records | minutes |
+
+| Metric           | Source                      | Unit    |
+| ---------------- | --------------------------- | ------- |
+| Weight           | Body Mass records           | lb      |
+| Sleep            | Sleep Analysis records      | hours   |
+| Steps            | Step Count records          | count   |
+| Resting HR       | Resting Heart Rate          | bpm     |
+| HRV              | Heart Rate Variability SDNN | ms      |
+| Active Calories  | Active Energy Burned        | kcal    |
+| Running Distance | Walking + Running Distance  | miles   |
+| Workout Minutes  | Workout records             | minutes |
+
 
 ## Derived Features
 
-| Feature | Description |
-|---|---|
-| `sleep_debt` | Rolling 7-day accumulated sleep deficit vs. 8h target |
-| `avg_7d_steps` | 7-day rolling average of daily steps |
-| `weight_trend_28d` | 28-day linear regression slope (lb/day) |
-| `training_load` | Exponentially weighted training stress |
-| `recovery_score` | Composite 0–1 score from sleep, HRV, RHR, training load |
+
+| Feature            | Description                                             |
+| ------------------ | ------------------------------------------------------- |
+| `sleep_debt`       | Rolling 7-day accumulated sleep deficit vs. 8h target   |
+| `avg_7d_steps`     | 7-day rolling average of daily steps                    |
+| `weight_trend_28d` | 28-day linear regression slope (lb/day)                 |
+| `training_load`    | Exponentially weighted training stress                  |
+| `recovery_score`   | Composite 0–1 score from sleep, HRV, RHR, training load |
+
 
 ## Configuration
 
 Edit `utils/config.py` to customize:
+
 - LLM endpoint URL and model name
 - Recovery score weights
 - Rolling window sizes
@@ -183,3 +191,95 @@ Edit `utils/config.py` to customize:
 - User goal
 
 User biometric data (height, age, weight) is automatically extracted from the Apple Health export — no manual configuration needed.
+
+## LLM Fine-Tuning (Article-Style 2-Phase Flow)
+
+This repo now supports the same pattern described in the referenced article:
+
+1. **Phase 1 (Raw examples)**: question + SQL + returned rows + cross-metric context + baseline answer
+2. **Phase 2 (Gold annotation)**: one-time high-quality annotation to create SFT chat data
+3. **LoRA training**: fast adapter training in `default`, `overnight`, or `low_memory` mode
+
+### Install Training Dependencies
+
+```bash
+# Install base deps first
+pip install -r requirements.txt
+
+# Install fine-tune deps
+pip install -r requirements-finetune.txt
+
+# Install CUDA PyTorch (example for CUDA 12.1)
+pip install --index-url https://download.pytorch.org/whl/cu121 torch torchvision torchaudio
+```
+
+### Phase 0: Build Local Health Database
+
+```bash
+python scripts/parse_health_data.py
+python scripts/aggregate_metrics.py
+```
+
+### Phase 1: Generate Raw Fine-Tune Examples
+
+```bash
+python scripts/generate_raw_finetune_examples.py \
+  --max-examples 270 \
+  --baseline-provider heuristic
+```
+
+Output: `data/finetune/raw_examples.jsonl`
+
+### Phase 2: Annotate and Build SFT Dataset
+
+Template (fully local fallback):
+
+```bash
+python scripts/annotate_finetune_examples.py --provider template
+```
+
+One-time cloud annotation (closest to article flow):
+
+```bash
+# Windows PowerShell
+$env:ANTHROPIC_API_KEY="your_key"
+python scripts/annotate_finetune_examples.py \
+  --provider anthropic \
+  --anthropic-model claude-sonnet-4-5
+```
+
+Output:
+
+- `data/finetune/annotated_examples.jsonl`
+- `data/finetune/health_sft.jsonl`
+
+### Train Qwen LoRA Adapter
+
+Default mode (quick validation):
+
+```bash
+python scripts/train_qwen_lora.py --mode default
+```
+
+Overnight mode (best quality):
+
+```bash
+python scripts/train_qwen_lora.py --mode overnight
+```
+
+Low-memory mode:
+
+```bash
+python scripts/train_qwen_lora.py --mode low_memory
+```
+
+Adapter output directory:
+
+- `models/qwen2_5_3b_health_lora/`
+
+### Training Modes
+
+- `default`: 400 steps, LoRA rank 8
+- `overnight`: 1200 steps, LoRA rank 16
+- `low_memory`: 400 steps, LoRA rank 4 (higher gradient accumulation)
+

@@ -1,4 +1,4 @@
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 *.pyo
@@ -16,8 +16,9 @@ build/
 venv/
 env/
 
-# Data (user-specific — not committed)
+# Data (user-specific â€” not committed)
 data/export.xml
+data/export.sanitized.xml
 data/raw_*.csv
 data/daily_metrics.csv
 data/user_info.csv
@@ -25,7 +26,7 @@ data/user_info.csv
 # Database (generated)
 database/health.db
 
-# Trained models (generated — can be large)
+# Trained models (generated â€” can be large)
 models/*.pkl
 
 # Logs and saved plans (generated)
